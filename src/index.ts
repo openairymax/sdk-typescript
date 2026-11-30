@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later OR Apache-2.0
 
 // AgentRT TypeScript SDK
-// Version: 0.1.1
+// Version: 0.1.21
 // Last updated: 2026-03-24
 //
 // 提供 TypeScript 接口与 AgentRT 系统交互。
@@ -83,4 +83,4 @@ export {
 export * from './utils';
 
 /** SDK 版本号 */
-export const VERSION = '3.0.0';
+export const VERSION = '0.1.21';

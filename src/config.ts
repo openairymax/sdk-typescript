@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later OR Apache-2.0
 
 // AgentRT TypeScript SDK - Configuration Module
-// Version: 0.1.1
+// Version: 0.1.21
 // Last updated: 2026-03-24
 //
 // 提供客户端配置的定义、创建、验证和合并功能。
@@ -59,7 +59,7 @@ export function defaultConfig(): manager {
     timeout: 30000,
     maxRetries: 3,
     retryDelay: 1000,
-    userAgent: 'AgentRT-TypeScript-tools/3.0.0',
+    userAgent: 'AgentRT-TypeScript-tools/0.1.21',
     debug: false,
     logLevel: 'info',
     maxConnections: 10,

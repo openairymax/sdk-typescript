@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later OR Apache-2.0
 
 // AgentRT TypeScript SDK - Main Entry
-// Version: 0.1.1
+// Version: 0.1.21
 // Last updated: 2026-03-24
 //
 // 提供 TypeScript 接口与 AgentRT 系统交互。
@@ -10,7 +10,6 @@
 // 与 Go SDK agentrt.go 保持一致。
 
 import { Client, APIClient } from './client';
-import { MockClient } from './client/mock';
 import {
   manager,
   ConfigOption,
