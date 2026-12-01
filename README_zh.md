@@ -18,19 +18,23 @@
 
 基于该 SDK 构建的 Agent 应用是**运行时租户**：通过 SDK 调用系统能力，而非直接访问内核内部。该 SDK 基于异步 / Promise，支持基于 WebSocket（`ws`）的流式传输，并暴露与运行时响应码一一对应的类型化错误码体系。
 
-## 双层 API 架构
+## API 架构
 
-每个 Airymax SDK 都提供顶层 `AgentRTClient`，内嵌四个资源客户端，分别覆盖运行时的一个平面：
+TypeScript SDK 提供三层 API：
 
 ```
-AgentRTClient
-├── CognitionClient   # 认知平面：任务 / 循环 / 推理
-├── SafetyClient      # 安全平面：审计 / 沙箱 / 策略
-├── ToolClient        # 工具平面：注册 / 调用 / 编排
-└── ChatClient        # 对话平面：LLM 路由 / 会话 / 流式
+AgentRT                       # 便捷门面（主入口类）
+├── tasks      : TaskManager    # 任务管理
+├── memories   : MemoryManager  # 记忆管理
+├── sessions   : SessionManager # 会话管理
+└── skills     : SkillManager   # 技能管理
+
+Client / APIClient            # 传输层（HTTP + 重试 + 超时 + 鉴权）
 ```
 
-在 TypeScript 中通过 `client.cognition`、`client.safety`、`client.tool`、`client.chat` 访问，每个都是带类型的客户端，底层是带重试的 `axios` HTTP 传输与 `ws` 流式传输。
+- **门面**：`AgentRT`（或 `createAgentRT(...opts)` 工厂）通过惰性 getter 暴露 `client.tasks`、`client.memories`、`client.sessions`、`client.skills`，各自由一个领域管理器实现。
+- **传输层**：`Client` 实现 `APIClient` 接口，负责 HTTP 传输、重试、超时与鉴权。
+- **领域管理器**：`TaskManager`、`MemoryManager`、`SessionManager`、`SkillManager` 分别封装任务、记忆、会话与技能平面。
 
 ## 目录结构
 
@@ -39,7 +43,7 @@ sdk-typescript/
 ├── src/
 │   ├── index.ts                # 公共 API 导出
 │   ├── agentrt.ts              # AgentRT 主类 + createAgentRT 工厂
-│   ├── agent.ts                # AgentRTClient 与内嵌资源客户端
+│   ├── agent.ts                # 旧版扁平 AgentRT 客户端（供旧版 task/memory/session/skill 使用）
 │   ├── manager.ts              # 配置管理（选项 + 环境变量）
 │   ├── config.ts               # 配置类型定义
 │   ├── errors.ts               # 错误类型与错误码常量
@@ -107,32 +111,34 @@ npm run build
 ### 创建客户端
 
 ```typescript
-import { AgentRTClient, createAgentRT } from '@agentrt/sdk';
+import { AgentRT, createAgentRT, withEndpoint } from '@agentrt/sdk';
 
-const client = new AgentRTClient({
-  endpoint: 'http://localhost:18789',
-  timeout: 30,
-  apiKey: 'your-api-key',
-});
+// 函数式选项工厂（推荐）：
+const client = createAgentRT(withEndpoint('http://localhost:18789'));
 
-// 或使用工厂函数：
-const client2 = createAgentRT({ endpoint: 'http://localhost:18789' });
+// 或直接构造 —— 构造函数接受同样的选项：
+const client2 = new AgentRT([withEndpoint('http://localhost:18789')]);
+
+// 或从环境变量创建（AGENTRT_ENDPOINT、AGENTRT_API_KEY 等）：
+const client3 = AgentRT.fromEnv();
 ```
 
-### 认知平面 —— 任务
+### 任务
 
 ```typescript
-const task = await client.cognition.submitTask({ input: 'analyze this data' });
-const result = await client.cognition.wait(task.id, 60_000);
+const task = await client.tasks.submit('analyze this data');
+const result = await client.tasks.wait(task.id, 60_000);
 console.log('Result:', result.output);
 ```
 
-### 对话平面 —— 流式
+### 记忆
 
 ```typescript
-for await (const chunk of client.chat.stream({ prompt: 'summarize the report' })) {
-  process.stdout.write(chunk.delta ?? '');
-}
+import { MemoryLayer } from '@agentrt/sdk';
+
+const memory = await client.memories.write('important fact', MemoryLayer.L1);
+const hits = await client.memories.search('important', 5);
+console.log('Hits:', hits.memories);
 ```
 
 ### 配置
@@ -161,7 +167,7 @@ import { HttpSyscallBinding, TaskSyscall } from '@agentrt/sdk';
 
 const binding = new HttpSyscallBinding('http://localhost:18789');
 const taskSyscall = new TaskSyscall(binding);
-const task = await taskSyscall.submit({ description: 'Process data' });
+const task = await taskSyscall.submit('Process data');
 ```
 
 ## 构建与测试

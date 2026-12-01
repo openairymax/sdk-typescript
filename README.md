@@ -18,19 +18,23 @@ The **Airymax TypeScript SDK** (`@agentrt/sdk`) provides a fully-typed Node.js i
 
 Agent applications built on this SDK are **runtime tenants**: they invoke system capabilities through the SDK rather than touching kernel internals directly. The SDK is async/Promise-based, supports streaming over WebSocket (`ws`), and exposes a typed error-code system that mirrors the runtime's response codes.
 
-## Double-Layer API Architecture
+## API Architecture
 
-Every Airymax SDK ships a top-level `AgentRTClient` that nests four resource clients, each covering one plane of the runtime:
+The TypeScript SDK provides three layers:
 
+```text
+AgentRT                       # 便捷门面（主入口类）
+├── tasks      : TaskManager    # 任务管理
+├── memories   : MemoryManager  # 记忆管理
+├── sessions   : SessionManager # 会话管理
+└── skills     : SkillManager   # 技能管理
+
+Client / APIClient            # 传输层（HTTP + 重试 + 超时 + 鉴权）
 ```
-AgentRTClient
-├── CognitionClient   # Cognition plane: tasks / loops / inference
-├── SafetyClient      # Safety plane: audit / sandbox / policy
-├── ToolClient        # Tool plane: register / invoke / orchestrate
-└── ChatClient        # Chat plane: LLM routing / sessions / streaming
-```
 
-In TypeScript these are accessed through `client.cognition`, `client.safety`, `client.tool`, and `client.chat`, each a typed client backed by an `axios` HTTP transport with retry and a `ws` streaming transport.
+- **Facade**: `AgentRT` (or the `createAgentRT(...opts)` factory) exposes lazy getters `client.tasks`, `client.memories`, `client.sessions`, and `client.skills`, each backed by a domain manager.
+- **Transport**: `Client` implements the `APIClient` interface and handles the HTTP transport, retry, timeout, and authentication.
+- **Domain managers**: `TaskManager`, `MemoryManager`, `SessionManager`, and `SkillManager` wrap the task, memory, session, and skill planes respectively.
 
 ## Directory Structure
 
@@ -39,7 +43,7 @@ sdk-typescript/
 ├── src/
 │   ├── index.ts                # Public API exports
 │   ├── agentrt.ts              # AgentRT main class + createAgentRT factory
-│   ├── agent.ts                # AgentRTClient + nested resource clients
+│   ├── agent.ts                # Legacy flat AgentRT client (used by legacy task/memory/session/skill)
 │   ├── manager.ts              # Configuration management (options + env)
 │   ├── config.ts               # Config type definitions
 │   ├── errors.ts               # Error types + error-code constants
@@ -107,49 +111,60 @@ npm run build
 ### Create a client
 
 ```typescript
-import { AgentRTClient, createAgentRT } from '@agentrt/sdk';
+import { AgentRT, createAgentRT, withEndpoint } from '@agentrt/sdk';
 
-const client = new AgentRTClient({
-  endpoint: 'http://localhost:18789',
-  timeout: 30,
-  apiKey: 'your-api-key',
-});
+// Factory with functional options (recommended):
+const client = createAgentRT(withEndpoint('http://localhost:18789'));
 
-// Or use the factory:
-const client2 = createAgentRT({ endpoint: 'http://localhost:18789' });
+// Or construct directly — the constructor accepts the same options:
+const client2 = new AgentRT([withEndpoint('http://localhost:18789')]);
+
+// Or from environment variables (AGENTRT_ENDPOINT, AGENTRT_API_KEY, ...):
+const client3 = AgentRT.fromEnv();
 ```
 
-### Cognition plane — tasks
+### Tasks
 
 ```typescript
-const task = await client.cognition.submitTask({ input: 'analyze this data' });
-const result = await client.cognition.wait(task.id, 60_000);
+const task = await client.tasks.submit('analyze this data');
+const result = await client.tasks.wait(task.id, 60_000);
 console.log('Result:', result.output);
 ```
 
-### Chat plane — streaming
+### Memory
 
 ```typescript
-for await (const chunk of client.chat.stream({ prompt: 'summarize the report' })) {
-  process.stdout.write(chunk.delta ?? '');
-}
+import { MemoryLayer } from '@agentrt/sdk';
+
+const memory = await client.memories.write('important fact', MemoryLayer.L1);
+const hits = await client.memories.search('important', 5);
+console.log('Hits:', hits.memories);
 ```
 
 ### Configuration
 
 ```typescript
 import {
-  newConfig, newConfigFromEnv,
+  createAgentRT, newConfig, newConfigFromEnv,
   withEndpoint, withTimeout, withMaxRetries,
   withAPIKey, withUserAgent, withDebug,
 } from '@agentrt/sdk';
 
-const config = newConfig(
+// Options are functions applied in order:
+const client = createAgentRT(
   withEndpoint('http://localhost:18789'),
   withTimeout(30_000),
   withAPIKey('your-key'),
   withDebug(true),
 );
+
+// Or build a config object explicitly:
+const config = newConfig(
+  withEndpoint('http://localhost:18789'),
+  withTimeout(30_000),
+  withMaxRetries(3),
+);
+const client2 = new AgentRT(config);
 
 const envConfig = newConfigFromEnv();
 ```
@@ -161,7 +176,7 @@ import { HttpSyscallBinding, TaskSyscall } from '@agentrt/sdk';
 
 const binding = new HttpSyscallBinding('http://localhost:18789');
 const taskSyscall = new TaskSyscall(binding);
-const task = await taskSyscall.submit({ description: 'Process data' });
+const task = await taskSyscall.submit('Process data');
 ```
 
 ## Build & Test
