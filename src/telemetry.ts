@@ -3,16 +3,17 @@
 
 // AgentRT TypeScript SDK Telemetry
 // Version: 0.1.21
-// Last updated: 2026-03-23
+// Last updated: 2026-03-24
+//
+// 轻量进程内遥测面：指标点（Meter）与跨度（Tracer）都有界存储，
+// 不依赖任何外部 OpenTelemetry 运行时；SpanStatus 复用 types/enums
+// 的统一枚举，避免两处定义漂移。
 
-/** ﻟﺟﺛﻟﺕ۹ﮒﭦﻠﺑﻝﭘﮔ?*/
-export enum SpanStatus {
-  OK = 'ok',
-  ERROR = 'error',
-  UNSET = 'unset',
-}
+import { SpanStatus } from './types/enums';
 
-/** ﮔﮔ ﮔﺍﮔ؟ﻝ?*/
+export { SpanStatus };
+
+/** 指标点：带时间戳与可选标签的单次观测。 */
 export interface MetricPoint {
   name: string;
   value: number;
@@ -20,7 +21,7 @@ export interface MetricPoint {
   tags?: Record<string, string>;
 }
 
-/** ﻟﺟﺛﻟﺕ۹ﮒﭦﻠﺑ */
+/** 跨度：一次被观测操作的起止与状态。 */
 export interface Span {
   name: string;
   status: SpanStatus;
@@ -30,17 +31,17 @@ export interface Span {
   tags?: Record<string, string>;
 }
 
-/** ﮔﮔ ﮔﭘﻠﮒ۷ﺅﺙﻝﭦﺟﻝ۷ﮒ؟ﮒ۷ﺅﺙ?*/
+/** 指标记录器：按名保存最近 N 个数据点，超出即淘汰最旧项。 */
 export class Meter {
   private metrics: Map<string, MetricPoint[]> = new Map();
   private maxDataPoints: number;
 
-  /** ﮒﮒﭨﭦﮔﺍﻝﮔﮔ ﮔﭘﻠﮒ?*/
+  /** 构造记录器；maxDataPoints 为每个指标名保留的数据点上限。 */
   constructor(maxDataPoints: number = 1000) {
     this.maxDataPoints = maxDataPoints;
   }
 
-  /** ﻟ؟ﺍﮒﺛﻛﺕﻛﺕ۹ﮔﮔ ﮔﺍﮔ؟ﻝﺗ */
+  /** 记录一个指标点。 */
   record(name: string, value: number, tags?: Record<string, string>): void {
     const point: MetricPoint = {
       name,
@@ -57,33 +58,33 @@ export class Meter {
     this.metrics.set(name, points);
   }
 
-  /** ﻟﺓﮒﮔﮒ؟ﮔﮔ ﻝﮔﮔﮔﺍﮔ؟ﻝﺗ */
+  /** 取某指标名下的数据点快照。 */
   get(name: string): MetricPoint[] {
     return this.metrics.get(name) || [];
   }
 
-  /** ﻟﺓﮒﮔﮔﮔﮔ ﮒﻝ۶?*/
+  /** 列出已登记的全部指标名。 */
   getAll(): string[] {
     return Array.from(this.metrics.keys());
   }
 
-  /** ﮔﺕﻝ۸ﭦﮔﮔﮔﮔ ?*/
+  /** 清空全部指标。 */
   reset(): void {
     this.metrics.clear();
   }
 }
 
-/** ﻟﺟﺛﻟﺕ۹ﮒ۷ﺅﺙﻝﭦﺟﻝ۷ﮒ؟ﮒ۷ﺅﺙ?*/
+/** 跨度记录器：保存最近 N 个已完成跨度，超出即淘汰最旧项。 */
 export class Tracer {
   private spans: Span[] = [];
   private maxSpans: number;
 
-  /** ﮒﮒﭨﭦﮔﺍﻝﻟﺟﺛﻟﺕ۹ﮒ?*/
+  /** 构造记录器；maxSpans 为保留的已完成跨度上限。 */
   constructor(maxSpans: number = 500) {
     this.maxSpans = maxSpans;
   }
 
-  /** ﮒﺙﮒ۶ﻛﺕﻛﺕ۹ﮔﺍﻝﻟﺟﺛﻟﺕ۹ﮒﭦﻠ?*/
+  /** 开始一个跨度（状态默认 OK，结束时间待 finishSpan 填充）。 */
   startSpan(name: string): Span {
     return {
       name,
@@ -93,7 +94,7 @@ export class Tracer {
     };
   }
 
-  /** ﮒ؟ﮔﻛﺕﻛﺕ۹ﻟﺟﺛﻟﺕ۹ﮒﭦﻠﺑﮒﺗﭘﻟ؟ﺍﮒﺛ */
+  /** 结束一个跨度并计入保留窗口。 */
   finishSpan(span: Span): void {
     span.endTime = Date.now();
     span.duration = span.endTime - span.startTime;
@@ -104,46 +105,46 @@ export class Tracer {
     }
   }
 
-  /** ﻟﺓﮒﮔﮔﮒﺓﺎﮒ؟ﮔﻝﻟﺟﺛﻟﺕ۹ﮒﭦﻠﺑﺅﺙﻟﺟﮒﮒﺁﮔ؛ﺅﺙ?*/
+  /** 取已完成跨度快照（浅拷贝，调用方修改不影响内部状态）。 */
   getSpans(): Span[] {
     return this.spans.map((s) => ({ ...s }));
   }
 
-  /** ﮔﺕﻝ۸ﭦﮔﮔﻟﺟﺛﻟﺕ۹ﮒﭦﻠ?*/
+  /** 清空全部跨度。 */
   reset(): void {
     this.spans = [];
   }
 }
 
-/** ﻠ۴ﮔﭖﻟﮒﮒ?*/
+/** 遥测聚合门面：组合 Meter 与 Tracer，并携带服务名。 */
 export class Telemetry {
   private meter: Meter;
   private tracer: Tracer;
   private serviceName: string;
 
-  /** ﮒﮒﭨﭦﮔﺍﻝﻠ۴ﮔﭖﻟﮒﮒ?*/
+  /** 构造门面；serviceName 用于标识指标与跨度的来源服务。 */
   constructor(serviceName: string = 'agentrt-sdk') {
     this.serviceName = serviceName;
     this.meter = new Meter();
     this.tracer = new Tracer();
   }
 
-  /** ﻟﺓﮒﮔﮔ ﮔﭘﻠﮒ?*/
+  /** 取指标记录器。 */
   getMeter(): Meter {
     return this.meter;
   }
 
-  /** ﻟﺓﮒﻟﺟﺛﻟﺕ۹ﮒ?*/
+  /** 取跨度记录器。 */
   getTracer(): Tracer {
     return this.tracer;
   }
 
-  /** ﻟﺓﮒﮔﮒ۰ﮒﻝ۶ﺍ */
+  /** 取服务名。 */
   getServiceName(): string {
     return this.serviceName;
   }
 
-  /** ﻠﻝﺛ؟ﮔﮔﻠ۴ﮔﭖﮔﺍﮔ?*/
+  /** 清空指标与跨度。 */
   reset(): void {
     this.meter.reset();
     this.tracer.reset();

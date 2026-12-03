@@ -18,6 +18,8 @@
  * - errors.ts: 错误定义
  * - client/: HTTP 客户端层
  * - modules/: 业务模块层 (task, memory, session, skill)
+ * - plugin.ts: 插件系统
+ * - telemetry.ts: 进程内遥测
  * - types/: 类型定义
  * - utils/: 工具函数
  */
@@ -64,6 +66,12 @@ export * from './types';
 
 // 错误
 export * from './errors';
+
+// 插件系统
+export * from './plugin';
+
+// 遥测（SpanStatus 统一由 ./types 导出，此处不重复）
+export { MetricPoint, Span, Meter, Tracer, Telemetry } from './telemetry';
 
 // Syscall 绑定
 export {
