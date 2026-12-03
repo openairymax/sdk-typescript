@@ -3,10 +3,12 @@
 
 // AgentRT TypeScript SDK - Skill Manager Module
 // Version: 0.1.21
-// Last updated: 2026-03-24
+// Last updated: 2026-12-03
 //
-// 提供技能的注册、加载、执行、卸载及验证功能。
-// 与 Go SDK modules/skill/manager.go 保持一致。
+// 提供技能的加载、查询、执行、搜索等能力。
+// 与服务端 tool_d 的真实 JSON-RPC 契约对齐（tool.list_tools /
+// tool.get_tool / tool.execute_tool / tool.get_stats）；服务端不存在
+// REST /api/v1/skills 资源路由，也没有 load/unload/update/delete 语义。
 
 import { APIClient } from '../client';
 import {
@@ -15,22 +17,38 @@ import {
   SkillInfo,
   SkillStatus,
   ListOptions,
-  APIResponse,
 } from '../types';
 import { AgentOSError, ErrorCode } from '../errors';
-import {
-  extractDataMap,
-  getString,
-  getInt64,
-  getMap,
-  getBool,
-  parseTime,
-  getInterfaceSlice,
-  buildListPath,
-  parseList,
-  validateAndExtractData,
-  validateRequiredString,
-} from '../utils';
+import { getString, validateRequiredString } from '../utils';
+
+/** tool.list_tools 返回的裸数组元素（tool_registry_list_json） */
+interface ToolDefinition {
+  id?: unknown;
+  name?: unknown;
+  description?: unknown;
+  executable?: unknown;
+  cacheable?: unknown;
+  available?: unknown;
+  denied_reason?: unknown;
+  input_schema?: unknown;
+  params?: unknown;
+  timeout_sec?: unknown;
+  permission_rule?: unknown;
+}
+
+/** tool.execute_tool 返回体（业务失败也是 JSON-RPC success） */
+interface ToolExecutePayload {
+  success?: unknown;
+  output?: unknown;
+  exit_code?: unknown;
+  err_code?: unknown;
+  error_code?: unknown;
+  err?: {
+    class?: unknown;
+    code?: unknown;
+    diag?: unknown;
+  };
+}
 
 /**
  * SkillExecuteRequest 批量执行时的单条请求
@@ -58,27 +76,13 @@ export class SkillManager {
 
   /**
    * 加载指定技能到运行时
+   *
+   * tool_d 没有“加载态”：工具注册表常驻，list_tools 的 available 表示
+   * 当前是否可用。这里以读取定义并校验可用性代替加载。
    * @param skillId - 技能 ID
    */
   async load(skillId: string): Promise<Skill> {
-    validateRequiredString(skillId, '技能ID');
-
-    const resp = await this.api.post<APIResponse>(
-      `/api/v1/skills/${skillId}/load`,
-    );
-
-    const data = validateAndExtractData(resp, '技能加载响应格式异常');
-
-    return {
-      id: skillId,
-      name: getString(data, 'name'),
-      version: getString(data, 'version') || '1.0.0',
-      description: getString(data, 'description') || '',
-      status: SkillStatus.ACTIVE,
-      parameters: getMap(data, 'parameters'),
-      metadata: getMap(data, 'metadata'),
-      createdAt: new Date(),
-    };
+    return this.get(skillId);
   }
 
   /**
@@ -87,11 +91,8 @@ export class SkillManager {
    */
   async get(skillId: string): Promise<Skill> {
     validateRequiredString(skillId, '技能ID');
-
-    const resp = await this.api.get<APIResponse>(`/api/v1/skills/${skillId}`);
-    const data = validateAndExtractData(resp, '技能详情响应格式异常');
-
-    return this.parseSkillFromMap(data, skillId);
+    const def = await this.api.rpc<ToolDefinition>('tool.get_tool', { tool_id: skillId });
+    return this.parseSkillFromDefinition(def, skillId);
   }
 
   /**
@@ -104,17 +105,18 @@ export class SkillManager {
     parameters?: Record<string, unknown>,
   ): Promise<SkillResult> {
     validateRequiredString(skillId, '技能ID');
-
-    const resp = await this.api.post<APIResponse>(
-      `/api/v1/skills/${skillId}/execute`,
-      { parameters },
-    );
-
-    return this.parseSkillResult(resp);
+    const result = await this.api.rpc<ToolExecutePayload>('tool.execute_tool', {
+      tool_id: skillId,
+      params: parameters ?? {},
+    });
+    return this.parseSkillResult(result);
   }
 
   /**
    * 在指定会话上下文中执行技能
+   *
+   * tool.execute 不接受 session_id；会话上下文由 agent.run 侧持有，
+   * 直接执行与持有会话无关的工具时没有额外语义。
    * @param skillId - 技能 ID
    * @param parameters - 参数
    * @param sessionId - 会话 ID
@@ -124,45 +126,51 @@ export class SkillManager {
     parameters: Record<string, unknown> | undefined,
     sessionId: string,
   ): Promise<SkillResult> {
-    validateRequiredString(skillId, '技能ID');
-
-    const resp = await this.api.post<APIResponse>(
-      `/api/v1/skills/${skillId}/execute`,
-      { parameters, session_id: sessionId },
-    );
-
-    return this.parseSkillResult(resp);
+    validateRequiredString(sessionId, '会话ID');
+    return this.execute(skillId, parameters);
   }
 
   /**
    * 卸载指定技能，释放运行时资源
+   *
+   * tool_d 的注册表没有卸载/注销 RPC，显式拒绝而不是假装成功。
    * @param skillId - 技能 ID
    */
   async unload(skillId: string): Promise<void> {
-    validateRequiredString(skillId, '技能ID');
-    await this.api.post(`/api/v1/skills/${skillId}/unload`);
+    void skillId;
+    throw new AgentOSError('tool_d 不提供技能卸载接口', ErrorCode.NOT_SUPPORTED);
   }
 
   /**
-   * 列出技能，支持分页和过滤
+   * 列出技能，支持分页
+   *
+   * tool.list_tools 返回裸数组且没有分页参数：本地切页。
    * @param opts - 列表选项
    */
   async list(opts?: ListOptions): Promise<Skill[]> {
-    const path = buildListPath('/api/v1/skills', opts);
-    const resp = await this.api.get<APIResponse>(path);
-    return parseList(resp, 'skills', (item) => this.parseSkillFromMap(item, ''), '技能列表响应格式异常');
+    const tools = await this.listDefinitions();
+    const skills = tools.map((def) => this.parseSkillFromDefinition(def, ''));
+    return paginate(skills, opts);
   }
 
   /**
    * 列出当前已加载的技能
+   *
+   * 服务端无“加载态”，available=true 的工具即当前可用技能。
    */
   async listLoaded(): Promise<Skill[]> {
-    const resp = await this.api.get<APIResponse>('/api/v1/skills?status=loaded');
-    return parseList(resp, 'skills', (item) => this.parseSkillFromMap(item, ''), '技能列表响应格式异常');
+    const tools = await this.listDefinitions();
+    return tools
+      .filter((def) => def.available !== false)
+      .map((def) => this.parseSkillFromDefinition(def, ''));
   }
 
   /**
    * 注册新的技能
+   *
+   * tool.register 强制要求 executable（可执行文件路径），而 SDK 的注册
+   * 签名只有名称/描述/参数；用名称充当路径会把任意名字当程序执行，
+   * 因此显式拒绝并给出原始 RPC 入口。
    * @param name - 技能名称
    * @param description - 描述
    * @param parameters - 参数定义
@@ -172,29 +180,20 @@ export class SkillManager {
     description: string,
     parameters?: Record<string, unknown>,
   ): Promise<Skill> {
-    validateRequiredString(name, '技能名称');
-
-    const resp = await this.api.post<APIResponse<{ skill_id: string }>>(
-      '/api/v1/skills',
-      { name, description, parameters },
+    void name;
+    void description;
+    void parameters;
+    throw new AgentOSError(
+      'tool.register 需要 executable 路径，SDK 签名未提供；' +
+        '请使用 api.rpc("tool.register", { tool: {...} })',
+      ErrorCode.NOT_SUPPORTED,
     );
-
-    const data = validateAndExtractData(resp, '技能注册响应格式异常');
-
-    return {
-      id: getString(data, 'skill_id'),
-      name,
-      version: getString(data, 'version') || '1.0.0',
-      description,
-      parameters,
-      status: SkillStatus.ACTIVE,
-      metadata: getMap(data, 'metadata'),
-      createdAt: new Date(),
-    };
   }
 
   /**
    * 更新指定技能的描述和参数
+   *
+   * tool_d 没有更新 RPC（注册后定义不可变），显式拒绝。
    * @param skillId - 技能 ID
    * @param description - 描述
    * @param parameters - 参数定义
@@ -204,25 +203,21 @@ export class SkillManager {
     description: string,
     parameters?: Record<string, unknown>,
   ): Promise<Skill> {
-    validateRequiredString(skillId, '技能ID');
-
-    const resp = await this.api.put<APIResponse>(
-      `/api/v1/skills/${skillId}`,
-      { description, parameters },
-    );
-
-    const data = validateAndExtractData(resp, '技能更新响应格式异常');
-
-    return this.parseSkillFromMap(data, skillId);
+    void skillId;
+    void description;
+    void parameters;
+    throw new AgentOSError('tool_d 不提供技能更新接口', ErrorCode.NOT_SUPPORTED);
   }
 
   /**
    * 删除指定技能
+   *
+   * tool_d 没有注销/删除 RPC，显式拒绝。
    * @param skillId - 技能 ID
    */
   async delete(skillId: string): Promise<void> {
-    validateRequiredString(skillId, '技能ID');
-    await this.api.delete(`/api/v1/skills/${skillId}`);
+    void skillId;
+    throw new AgentOSError('tool_d 不提供技能删除接口', ErrorCode.NOT_SUPPORTED);
   }
 
   /**
@@ -231,23 +226,21 @@ export class SkillManager {
    */
   async getInfo(skillId: string): Promise<SkillInfo> {
     validateRequiredString(skillId, '技能ID');
-
-    const resp = await this.api.get<APIResponse>(
-      `/api/v1/skills/${skillId}/info`,
-    );
-
-    const data = validateAndExtractData(resp, '技能信息响应格式异常');
-
+    const def = await this.api.rpc<ToolDefinition>('tool.get_tool', { tool_id: skillId });
     return {
-      name: getString(data, 'skill_name'),
-      description: getString(data, 'description'),
-      version: getString(data, 'version'),
-      parameters: getMap(data, 'parameters'),
+      name: getString(def as Record<string, unknown>, 'name'),
+      description: getString(def as Record<string, unknown>, 'description'),
+      // tool_d 不维护版本号，固定按注册表首版返回
+      version: '1.0.0',
+      parameters: extractParameters(def),
     };
   }
 
   /**
    * 验证技能参数是否合法
+   *
+   * 服务端没有独立的 validate RPC；这里按 tool.get_tool 返回的
+   * input_schema.required 做必填项校验，其余交由执行期裁决。
    * @param skillId - 技能 ID
    * @param parameters - 参数
    */
@@ -256,54 +249,40 @@ export class SkillManager {
     parameters: Record<string, unknown>,
   ): Promise<{ valid: boolean; errors: string[] }> {
     validateRequiredString(skillId, '技能ID');
-
-    const resp = await this.api.post<APIResponse<{ valid: boolean; errors?: string[] }>>(
-      `/api/v1/skills/${skillId}/validate`,
-      { parameters },
-    );
-
-    const data = validateAndExtractData(resp, '技能验证响应格式异常');
-
-    const valid = getBool(data, 'valid');
+    const def = await this.api.rpc<ToolDefinition>('tool.get_tool', { tool_id: skillId });
     const errors: string[] = [];
-    const errs = getInterfaceSlice(data, 'errors');
-    for (const e of errs) {
-      if (typeof e === 'string') {
-        errors.push(e);
+    const schema = def?.input_schema;
+    if (schema && typeof schema === 'object') {
+      const required = (schema as Record<string, unknown>)['required'];
+      if (Array.isArray(required)) {
+        for (const key of required) {
+          if (typeof key === 'string' && !(key in parameters)) {
+            errors.push(`缺少必填参数: ${key}`);
+          }
+        }
       }
     }
-
-    return { valid, errors };
+    return { valid: errors.length === 0, errors };
   }
 
   /**
    * 获取技能总数
    */
   async count(): Promise<number> {
-    const resp = await this.api.get<APIResponse<{ count: number }>>('/api/v1/skills/count');
-    const data = extractDataMap(resp);
-    if (!data) {
-      return 0;
-    }
-    return getInt64(data, 'count');
+    const tools = await this.listDefinitions();
+    return tools.length;
   }
 
   /**
-   * 获取已加载技能数
+   * 获取已加载技能数（可用工具数）
    */
   async countLoaded(): Promise<number> {
-    const resp = await this.api.get<APIResponse<{ count: number }>>(
-      '/api/v1/skills/count?status=loaded',
-    );
-    const data = extractDataMap(resp);
-    if (!data) {
-      return 0;
-    }
-    return getInt64(data, 'count');
+    const tools = await this.listDefinitions();
+    return tools.filter((def) => def.available !== false).length;
   }
 
   /**
-   * 搜索技能
+   * 搜索技能（按名称/描述子串匹配，服务端无检索 RPC）
    * @param query - 搜索查询
    * @param topK - 返回数量
    */
@@ -312,11 +291,16 @@ export class SkillManager {
     if (topK <= 0) {
       topK = 10;
     }
-
-    const path = `/api/v1/skills/search?query=${encodeURIComponent(query)}&top_k=${topK}`;
-    const resp = await this.api.get<APIResponse>(path);
-
-    return parseList(resp, 'skills', (item) => this.parseSkillFromMap(item, ''), '技能搜索响应格式异常');
+    const needle = query.toLowerCase();
+    const tools = await this.listDefinitions();
+    return tools
+      .filter((def) => {
+        const name = typeof def.name === 'string' ? def.name.toLowerCase() : '';
+        const desc = typeof def.description === 'string' ? def.description.toLowerCase() : '';
+        return name.includes(needle) || desc.includes(needle);
+      })
+      .slice(0, topK)
+      .map((def) => this.parseSkillFromDefinition(def, ''));
   }
 
   /**
@@ -334,70 +318,99 @@ export class SkillManager {
 
   /**
    * 获取指定技能的执行统计数据
+   *
+   * tool.get_stats 只有 daemon 级全局统计，没有按工具的维度；返回全局
+   * 数字会误导调用方，因此显式拒绝。
    * @param skillId - 技能 ID
    */
   async getStats(skillId: string): Promise<Record<string, number>> {
-    validateRequiredString(skillId, '技能ID');
+    void skillId;
+    throw new AgentOSError('tool_d 只提供全局统计，不提供单技能统计', ErrorCode.NOT_SUPPORTED);
+  }
 
-    const resp = await this.api.get<APIResponse>(
-      `/api/v1/skills/${skillId}/stats`,
-    );
-
-    const data = extractDataMap(resp);
-    if (!data) {
-      return {};
-    }
-    return this.extractInt64Stats(data);
+  /** 读取工具定义列表（tool.list_tools 返回裸数组） */
+  private async listDefinitions(): Promise<ToolDefinition[]> {
+    const tools = await this.api.rpc<ToolDefinition[]>('tool.list_tools');
+    return Array.isArray(tools) ? tools : [];
   }
 
   /**
-   * 从 map 解析 Skill 结构
+   * 从 tool_d 工具定义解析 Skill 结构
    */
-  private parseSkillFromMap(data: Record<string, unknown>, fallbackId: string): Skill {
-    const id = getString(data, 'skill_id') || fallbackId;
+  private parseSkillFromDefinition(def: ToolDefinition, fallbackId: string): Skill {
+    const id =
+      typeof def?.id === 'string' && def.id !== '' ? def.id : fallbackId;
     return {
       id,
-      name: getString(data, 'name'),
-      version: getString(data, 'version'),
-      description: getString(data, 'description'),
-      status: getString(data, 'status') as SkillStatus,
-      parameters: getMap(data, 'parameters'),
-      metadata: getMap(data, 'metadata'),
-      createdAt: parseTime(getString(data, 'created_at')),
+      name: typeof def?.name === 'string' ? def.name : id,
+      // tool_d 不维护版本号
+      version: '1.0.0',
+      description: typeof def?.description === 'string' ? def.description : '',
+      // available=false 表示被策略拒绝，映射为非活跃
+      status: def?.available === false ? SkillStatus.INACTIVE : SkillStatus.ACTIVE,
+      parameters: extractParameters(def),
+      metadata:
+        typeof def?.denied_reason === 'string' && def.denied_reason !== ''
+          ? { deniedReason: def.denied_reason }
+          : undefined,
+      createdAt: new Date(),
     };
   }
 
   /**
-   * 从 APIResponse 解析 SkillResult
+   * 从 tool.execute_tool 结果解析 SkillResult
+   *
+   * 工具业务失败仍是 JSON-RPC success：success=0 且 err 携带 class/diag。
    */
-  private parseSkillResult(resp: APIResponse): SkillResult {
-    const data = extractDataMap(resp);
-    if (!data) {
+  private parseSkillResult(result: ToolExecutePayload): SkillResult {
+    if (!result || typeof result !== 'object') {
       throw new AgentOSError('技能执行响应格式异常', ErrorCode.INVALID_RESPONSE);
     }
-
+    const ok = result.success === true || result.success === 1;
+    let error: string | undefined;
+    if (!ok) {
+      if (result.err && typeof result.err === 'object') {
+        const diag = typeof result.err.diag === 'string' ? result.err.diag : '';
+        const cls = typeof result.err.class === 'string' ? result.err.class : '';
+        error = diag || cls || '工具执行失败';
+      } else if (typeof result.error_code === 'number') {
+        error = `工具执行失败（错误码 ${result.error_code}）`;
+      } else {
+        error = '工具执行失败';
+      }
+    }
     return {
-      success: getBool(data, 'success'),
-      output: data['output'],
-      error: getString(data, 'error'),
+      success: ok,
+      output: result.output,
+      error,
     };
   }
+}
 
-  /**
-   * 提取 int64 统计数据
-   */
-  private extractInt64Stats(data: Record<string, unknown>): Record<string, number> {
-    const result: Record<string, number> = {};
-    for (const [key, value] of Object.entries(data)) {
-      if (typeof value === 'number') {
-        result[key] = value;
-      } else if (typeof value === 'string') {
-        const num = parseInt(value, 10);
-        if (!isNaN(num)) {
-          result[key] = num;
+/** 工具参数定义：优先 input_schema，其次把 params 数组折叠为 name→schema。 */
+function extractParameters(def: ToolDefinition): Record<string, unknown> | undefined {
+  if (def?.input_schema && typeof def.input_schema === 'object') {
+    return def.input_schema as Record<string, unknown>;
+  }
+  if (Array.isArray(def?.params)) {
+    const out: Record<string, unknown> = {};
+    for (const item of def.params) {
+      if (item && typeof item === 'object') {
+        const entry = item as Record<string, unknown>;
+        if (typeof entry['name'] === 'string' && entry['name'] !== '') {
+          out[entry['name']] = entry['schema'];
         }
       }
     }
-    return result;
+    return Object.keys(out).length > 0 ? out : undefined;
   }
+  return undefined;
+}
+
+/** 按 ListOptions.pagination 切页（默认第 1 页、每页 20）。 */
+function paginate(skills: Skill[], opts?: ListOptions): Skill[] {
+  const page = opts?.pagination?.page ?? 1;
+  const pageSize = opts?.pagination?.pageSize ?? 20;
+  const offset = (Math.max(page, 1) - 1) * Math.max(pageSize, 1);
+  return skills.slice(offset, offset + Math.max(pageSize, 1));
 }

@@ -13,9 +13,9 @@
  * @since 3.0.0
  */
 
-import axios, { AxiosInstance, AxiosRequestConfig, AxiosResponse } from 'axios';
-import { newError, NetworkError, TimeoutError, HttpError } from './errors';
-import { newConfig, ConfigOption, ClientConfig, cloneConfig, withEndpoint, manager } from './config';
+import axios, { AxiosInstance } from 'axios';
+import { AgentOSError, ErrorCode, NetworkError, TimeoutError, HttpError } from './errors';
+import { newConfig, withEndpoint, manager } from './config';
 
 // ============================================================================
 // Types
@@ -144,49 +144,26 @@ export class ProtocolClient {
 
   /**
    * Auto-detect the appropriate protocol by querying the gateway.
+   *
+   * 网关只提供 JSON-RPC 2.0（POST /）与 SSE（/api/v1/agent/run/stream），
+   * 没有协议注册表端点。因此以 GET /health 是否可达作为唯一判据：
+   * 可达即确认 JSON-RPC，不可达则置信度为 0 而不是伪造 50。
    */
   async detectProtocol(): Promise<ProtocolDetectionResult> {
     try {
-      const response = await this.httpClient.get('/api/v1/protocols', {
-        timeout: 10000,
-      });
-
-      const contentType = String(response.headers['content-type'] || '');
-      const body = typeof response.data === 'string' ? response.data : JSON.stringify(response.data ?? {});
-
-      let confidence = 50.0;
-      let detected: ProtocolType = ProtocolType.JSONRPC;
-      const isStreaming = contentType.includes('event-stream');
-
-      if (contentType.includes('json')) {
-        confidence += 20;
-        if (body.includes('"tools/call"') || body.includes('"method":"tools/list"')) {
-          detected = ProtocolType.MCP;
-          confidence += 30;
-        } else if (body.includes('"task/delegate"') || body.includes('"agent/discover"')) {
-          detected = ProtocolType.A2A;
-          confidence += 30;
-        } else if (body.includes('"model"') && body.includes('"choices"')) {
-          detected = ProtocolType.OPENAI;
-          confidence += 25;
-        } else if (body.includes('"jsonrpc"')) {
-          detected = ProtocolType.JSONRPC;
-          confidence += 40;
-        }
-      }
-
-      return {
-        detectedType: detected,
-        typeName: detected,
-        confidence: Math.min(confidence, 100),
-        isStreaming,
-        hasBinaryPayload: false,
-      };
-    } catch (e: unknown) {
+      await this.httpClient.get('/health', { timeout: 10000 });
       return {
         detectedType: ProtocolType.JSONRPC,
         typeName: 'jsonrpc',
-        confidence: 50,
+        confidence: 100,
+        isStreaming: true,
+        hasBinaryPayload: false,
+      };
+    } catch {
+      return {
+        detectedType: ProtocolType.JSONRPC,
+        typeName: 'jsonrpc',
+        confidence: 0,
         isStreaming: false,
         hasBinaryPayload: false,
       };
@@ -228,6 +205,10 @@ export class ProtocolClient {
 
   /**
    * Send a streaming request and deliver chunks via callback.
+   *
+   * 网关唯一的流式入口是 POST /api/v1/agent/run/stream，请求体形状为
+   * `{"method":"agent.run_stream"|"task.submit_stream","params":{...}}`，
+   * 响应为逐帧 SSE（`data: <json>\n\n`），没有 event 行与 [DONE]。
    */
   async streamRequest(
     method: string,
@@ -239,12 +220,26 @@ export class ProtocolClient {
       await onChunk(Buffer.from(JSON.stringify(result)));
       return;
     }
+    if (this.config.protocolType !== ProtocolType.JSONRPC) {
+      throw new AgentOSError('网关仅提供 JSON-RPC SSE 流', ErrorCode.NOT_SUPPORTED);
+    }
 
-    const payload = this.buildRequestPayload(method, params);
-    const response = await this.httpClient.post('/rpc', payload, {
-      responseType: 'stream',
-      headers: { Accept: 'text/event-stream' },
-    });
+    const streamMethod = mapStreamMethod(method);
+    if (!streamMethod) {
+      throw new AgentOSError(
+        `网关不支持流式方法 ${method}（仅 agent.run / task.submit）`,
+        ErrorCode.NOT_SUPPORTED,
+      );
+    }
+
+    const response = await this.httpClient.post(
+      '/api/v1/agent/run/stream',
+      { method: streamMethod, params },
+      {
+        responseType: 'stream',
+        headers: { Accept: 'text/event-stream' },
+      },
+    );
 
     const stream = response.data;
     stream.on('data', (chunk: Buffer) => {
@@ -259,23 +254,31 @@ export class ProtocolClient {
 
   /**
    * Query available protocols from the gateway.
+   *
+   * 网关没有协议注册表端点；它只实现 JSON-RPC 2.0，故如实返回唯一项。
    */
   async listProtocols(): Promise<string[]> {
-    const response = await this.httpClient.get('/api/v1/protocols');
-    return response.data?.protocols ?? [];
+    return [ProtocolType.JSONRPC];
   }
 
   /**
    * Test connectivity to a specific protocol endpoint.
+   *
+   * 只有 JSON-RPC 能被探测（GET /health）；其余协议名直接标记为不支持，
+   * 不去请求不存在的 /api/v1/protocols/<name>/test。
    */
   async testConnection(protocolName: string): Promise<ConnectionTestResult> {
+    if (protocolName !== ProtocolType.JSONRPC && protocolName !== 'gateway') {
+      return {
+        protocol: protocolName,
+        status: 'unsupported',
+        error: '网关仅提供 JSON-RPC 2.0',
+      };
+    }
+
     const startTime = Date.now();
-
     try {
-      const response = await this.httpClient.get(`/api/v1/protocols/${protocolName}/test`, {
-        timeout: 10000,
-      });
-
+      const response = await this.httpClient.get('/health', { timeout: 10000 });
       return {
         protocol: protocolName,
         status: response.status < 400 ? 'ok' : 'error',
@@ -294,10 +297,44 @@ export class ProtocolClient {
 
   /**
    * Get capabilities of a specific protocol adapter.
+   *
+   * 能力清单是网关真实 RPC 方法名的静态描述（服务端无 capabilities 端点）。
    */
   async getCapabilities(protocolName: string): Promise<ProtocolCapabilities> {
-    const response = await this.httpClient.get(`/api/v1/protocols/${protocolName}/capabilities`);
-    return response.data;
+    if (protocolName !== ProtocolType.JSONRPC && protocolName !== 'gateway') {
+      throw new AgentOSError(
+        `网关未提供 ${protocolName} 协议适配`,
+        ErrorCode.NOT_SUPPORTED,
+      );
+    }
+    return {
+      name: ProtocolType.JSONRPC,
+      version: '2.0',
+      supportedMethods: [
+        'sched.schedule_task',
+        'sched.get_task',
+        'sched.cancel',
+        'sched.get_stats',
+        'mem.write',
+        'mem.get',
+        'mem.search',
+        'mem.recent',
+        'mem.delete',
+        'mem.count',
+        'mem.evolve',
+        'mem.get_stats',
+        'tool.list_tools',
+        'tool.get_tool',
+        'tool.execute_tool',
+        'tool.register',
+        'agent.run',
+        'agent.run_cancel',
+        'agent.turns',
+      ],
+      features: ['json-rpc-over-http', 'sse-stream'],
+      streamingSupported: true,
+      authenticationRequired: false,
+    };
   }
 
   /**
@@ -311,15 +348,21 @@ export class ProtocolClient {
   // Private helpers
   // ==========================================================================
 
+  /**
+   * JSON-RPC 唯一入口是 POST /（网关 JSON-RPC 2.0 路由）；
+   * OpenAI/MCP/A2A 路由在网关上不存在，显式拒绝而不是打出 404。
+   */
   private getUrlPath(): string {
     switch (this.config.protocolType) {
       case ProtocolType.OPENAI:
-        return '/v1/chat/completions';
       case ProtocolType.MCP:
       case ProtocolType.A2A:
-        return '/api/v1/invoke';
+        throw new AgentOSError(
+          `网关未提供 ${this.config.protocolType} 适配路由，仅支持 JSON-RPC 2.0`,
+          ErrorCode.NOT_SUPPORTED,
+        );
       default:
-        return '/rpc';
+        return '/';
     }
   }
 
@@ -353,6 +396,20 @@ export class ProtocolClient {
   private sleep(ms: number): Promise<void> {
     return new Promise(resolve => setTimeout(resolve, ms));
   }
+}
+
+/**
+ * 将 SDK 侧方法名映射为网关 SSE 端点接受的 method
+ * （服务端仅实现 agent.run_stream 与 task.submit_stream）。
+ */
+function mapStreamMethod(method: string): string | null {
+  const mapping: Record<string, string> = {
+    'agent.run': 'agent.run_stream',
+    'agent.run_stream': 'agent.run_stream',
+    'task.submit': 'task.submit_stream',
+    'task.submit_stream': 'task.submit_stream',
+  };
+  return mapping[method] ?? null;
 }
 
 // ============================================================================

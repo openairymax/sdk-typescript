@@ -30,7 +30,29 @@ interface MockResponse<T = unknown> {
  */
 export class MockClient implements APIClient {
   private responses: Map<string, MockResponse> = new Map();
+  private rpcResponses: Map<string, MockResponse> = new Map();
   private requestLog: Array<{ method: string; path: string; body?: unknown; timestamp: Date }> = [];
+
+  /**
+   * 设置 RPC Mock 响应（按方法名，如 `mem.write`）
+   */
+  setRpcResponse<T>(method: string, response: MockResponse<T>): void {
+    this.rpcResponses.set(method, response as MockResponse);
+  }
+
+  /**
+   * 设置 RPC 默认成功结果
+   */
+  setRpcSuccessResponse<T>(method: string, data: T): void {
+    this.setRpcResponse(method, { data });
+  }
+
+  /**
+   * 设置 RPC 错误响应
+   */
+  setRpcError(method: string, error: AgentOSError): void {
+    this.setRpcResponse(method, { data: null, error });
+  }
 
   /**
    * 设置 Mock 响应
@@ -77,6 +99,7 @@ export class MockClient implements APIClient {
    */
   reset(): void {
     this.responses.clear();
+    this.rpcResponses.clear();
     this.requestLog = [];
   }
 
@@ -210,5 +233,33 @@ export class MockClient implements APIClient {
    */
   async delete<T = APIResponse>(path: string, _opts?: RequestOption[]): Promise<T> {
     return this.mockRequest<T>('DELETE', path);
+  }
+
+  /**
+   * 执行 JSON-RPC 调用（Mock 实现，按方法名匹配）
+   */
+  async rpc<T = unknown>(
+    method: string,
+    params?: Record<string, unknown>,
+    _opts?: RequestOption[],
+  ): Promise<T> {
+    this.requestLog.push({
+      method: 'RPC',
+      path: method,
+      body: params,
+      timestamp: new Date(),
+    });
+
+    const mocked = this.rpcResponses.get(method);
+    if (!mocked) {
+      return {} as T;
+    }
+    if (mocked.delay && mocked.delay > 0) {
+      await this.sleep(mocked.delay);
+    }
+    if (mocked.error) {
+      throw mocked.error;
+    }
+    return mocked.data as T;
   }
 }

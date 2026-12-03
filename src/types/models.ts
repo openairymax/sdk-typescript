@@ -236,8 +236,8 @@ export interface HealthStatus {
   status: string;
   /** 版本 */
   version: string;
-  /** 运行时间（秒） */
-  uptime: number;
+  /** 运行时间（秒）；网关 /health 不提供时省略 */
+  uptime?: number;
   /** 健康检查项 */
   checks: Record<string, string>;
   /** 时间戳 */
@@ -246,26 +246,29 @@ export interface HealthStatus {
 
 /**
  * 系统运行指标快照
+ *
+ * 网关 /metrics 返回按模块分组的遥测快照，只有能识别到的同名指标会被
+ * 回填，其余字段省略（undefined），避免用 0 伪造“无流量”结论。
  */
 export interface Metrics {
   /** 任务总数 */
-  tasksTotal: number;
+  tasksTotal?: number;
   /** 已完成任务数 */
-  tasksCompleted: number;
+  tasksCompleted?: number;
   /** 失败任务数 */
-  tasksFailed: number;
+  tasksFailed?: number;
   /** 记忆总数 */
-  memoriesTotal: number;
+  memoriesTotal?: number;
   /** 活跃会话数 */
-  sessionsActive: number;
+  sessionsActive?: number;
   /** 已加载技能数 */
-  skillsLoaded: number;
+  skillsLoaded?: number;
   /** CPU 使用率 */
-  cpuUsage: number;
+  cpuUsage?: number;
   /** 内存使用率 */
-  memoryUsage: number;
+  memoryUsage?: number;
   /** 请求计数 */
-  requestCount: number;
+  requestCount?: number;
   /** 平均延迟（毫秒） */
-  averageLatencyMs: number;
+  averageLatencyMs?: number;
 }

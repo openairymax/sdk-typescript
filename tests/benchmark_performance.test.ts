@@ -31,11 +31,10 @@ describe('AgentRT Performance Benchmarks', () => {
   describe('Task Operations', () => {
     it('should submit task within threshold', async () => {
       const mock = new MockClient();
-      mock.setResponse('POST', '/api/v1/tasks', {
-        success: true,
-        data: { task_id: 'test-task-id' },
-        message: 'OK',
-      } as any);
+      mock.setRpcSuccessResponse('sched.schedule_task', {
+        task_id: 'test-task-id',
+        status: 'pending',
+      });
       const taskManager = new TaskManager(mock);
 
       const startTime = performance.now();
@@ -48,11 +47,10 @@ describe('AgentRT Performance Benchmarks', () => {
 
     it('should get task within threshold', async () => {
       const mock = new MockClient();
-      mock.setResponse('GET', '/api/v1/tasks/test-task-id', {
-        success: true,
-        data: { task_id: 'test-task-id', status: 'pending' },
-        message: 'OK',
-      } as any);
+      mock.setRpcSuccessResponse('sched.get_task', {
+        task_id: 'test-task-id',
+        status: 'pending',
+      });
       const taskManager = new TaskManager(mock);
 
       const startTime = performance.now();
@@ -63,30 +61,32 @@ describe('AgentRT Performance Benchmarks', () => {
       expect(duration).toBeLessThan(PERFORMANCE_THRESHOLDS.maxTaskGetTime);
     });
 
-    it('should list tasks within threshold', async () => {
+    it('should reject unsupported task list quickly', async () => {
       const mock = new MockClient();
-      mock.setResponse('GET', '/api/v1/tasks', {
-        success: true,
-        data: { tasks: [] },
-        message: 'OK',
-      } as any);
       const taskManager = new TaskManager(mock);
 
+      // 计时只覆盖「不支持的能力被立即拒绝」本身：把 jest 的 rejects
+      // 匹配器开销算进来会让阈值在并发负载下失真（匹配器首跑数十毫秒）。
       const startTime = performance.now();
-      await taskManager.list();
+      let rejected: unknown;
+      try {
+        await taskManager.list();
+      } catch (err) {
+        rejected = err;
+      }
       const endTime = performance.now();
       const duration = endTime - startTime;
 
+      expect(rejected).toBeInstanceOf(Error);
       expect(duration).toBeLessThan(PERFORMANCE_THRESHOLDS.maxTaskListTime);
     });
 
     it('should handle concurrent task operations', async () => {
       const mock = new MockClient();
-      mock.setResponse('POST', '/api/v1/tasks', {
-        success: true,
-        data: { task_id: 'test-task-id' },
-        message: 'OK',
-      } as any);
+      mock.setRpcSuccessResponse('sched.schedule_task', {
+        task_id: 'test-task-id',
+        status: 'pending',
+      });
       const taskManager = new TaskManager(mock);
 
       const startTime = performance.now();
@@ -107,11 +107,7 @@ describe('AgentRT Performance Benchmarks', () => {
   describe('Memory Operations', () => {
     it('should write memory within threshold', async () => {
       const mock = new MockClient();
-      mock.setResponse('POST', '/api/v1/memories', {
-        success: true,
-        data: { memory_id: 'test-memory-id' },
-        message: 'OK',
-      } as any);
+      mock.setRpcSuccessResponse('mem.write', { record_id: 'test-memory-id' });
       const memoryManager = new MemoryManager(mock);
 
       const startTime = performance.now();
@@ -124,11 +120,11 @@ describe('AgentRT Performance Benchmarks', () => {
 
     it('should get memory within threshold', async () => {
       const mock = new MockClient();
-      mock.setResponse('GET', '/api/v1/memories/test-memory-id', {
-        success: true,
-        data: { memory_id: 'test-memory-id', content: 'test', layer: 'L2' },
-        message: 'OK',
-      } as any);
+      mock.setRpcSuccessResponse('mem.get', {
+        data: 'test',
+        length: 4,
+        metadata: JSON.stringify({ layer: 'L2' }),
+      });
       const memoryManager = new MemoryManager(mock);
 
       const startTime = performance.now();
@@ -141,11 +137,7 @@ describe('AgentRT Performance Benchmarks', () => {
 
     it('should search memory within threshold', async () => {
       const mock = new MockClient();
-      mock.setResponse('GET', '/api/v1/memories/search', {
-        success: true,
-        data: { memories: [], total: 0 },
-        message: 'OK',
-      } as any);
+      mock.setRpcSuccessResponse('mem.search', { results: [], total: 0 });
       const memoryManager = new MemoryManager(mock);
 
       const startTime = performance.now();
@@ -160,11 +152,6 @@ describe('AgentRT Performance Benchmarks', () => {
   describe('Session Operations', () => {
     it('should create session within threshold', async () => {
       const mock = new MockClient();
-      mock.setResponse('POST', '/api/v1/sessions', {
-        success: true,
-        data: { session_id: 'test-session-id' },
-        message: 'OK',
-      } as any);
       const sessionManager = new SessionManager(mock);
 
       const startTime = performance.now();
@@ -177,15 +164,11 @@ describe('AgentRT Performance Benchmarks', () => {
 
     it('should get session within threshold', async () => {
       const mock = new MockClient();
-      mock.setResponse('GET', '/api/v1/sessions/test-session-id', {
-        success: true,
-        data: { session_id: 'test-session-id', user_id: 'test-user' },
-        message: 'OK',
-      } as any);
       const sessionManager = new SessionManager(mock);
+      const created = await sessionManager.create('test-user');
 
       const startTime = performance.now();
-      await sessionManager.get('test-session-id');
+      await sessionManager.get(created.id);
       const endTime = performance.now();
       const duration = endTime - startTime;
 
@@ -196,11 +179,10 @@ describe('AgentRT Performance Benchmarks', () => {
   describe('Skill Operations', () => {
     it('should get skill within threshold', async () => {
       const mock = new MockClient();
-      mock.setResponse('GET', '/api/v1/skills/test-skill-id', {
-        success: true,
-        data: { skill_id: 'test-skill-id', name: 'test skill' },
-        message: 'OK',
-      } as any);
+      mock.setRpcSuccessResponse('tool.get_tool', {
+        id: 'test-skill-id',
+        name: 'test skill',
+      });
       const skillManager = new SkillManager(mock);
 
       const startTime = performance.now();
@@ -213,11 +195,7 @@ describe('AgentRT Performance Benchmarks', () => {
 
     it('should list skills within threshold', async () => {
       const mock = new MockClient();
-      mock.setResponse('GET', '/api/v1/skills', {
-        success: true,
-        data: { skills: [] },
-        message: 'OK',
-      } as any);
+      mock.setRpcSuccessResponse('tool.list_tools', []);
       const skillManager = new SkillManager(mock);
 
       const startTime = performance.now();

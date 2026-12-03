@@ -17,6 +17,7 @@ import {
   withTimeout,
   TaskStatus,
   MemoryLayer,
+  SessionStatus,
   TaskError,
   MemoryError,
   SessionError,
@@ -66,25 +67,18 @@ describe('AgentRT Client', () => {
 describe('TaskManager', () => {
   test('should submit task', async () => {
     const mock = new MockClient();
-    mock.setResponse('POST', '/api/v1/tasks', {
-      success: true,
-      data: { task_id: 'task-123' },
-      message: 'OK',
-    } as any);
+    mock.setRpcSuccessResponse('sched.schedule_task', { task_id: 'task-123', status: 'pending' });
 
     const taskManager = new TaskManager(mock);
     const task = await taskManager.submit('test task');
 
     expect(task.id).toBe('task-123');
+    expect(task.status).toBe(TaskStatus.PENDING);
   });
 
   test('should query task status', async () => {
     const mock = new MockClient();
-    mock.setResponse('GET', '/api/v1/tasks/task-123', {
-      success: true,
-      data: { task_id: 'task-123', status: TaskStatus.RUNNING, description: 'test task' },
-      message: 'OK',
-    } as any);
+    mock.setRpcSuccessResponse('sched.get_task', { task_id: 'task-123', status: 'running' });
 
     const taskManager = new TaskManager(mock);
     const status = await taskManager.query('task-123');
@@ -94,11 +88,7 @@ describe('TaskManager', () => {
 
   test('should get task details', async () => {
     const mock = new MockClient();
-    mock.setResponse('GET', '/api/v1/tasks/task-123', {
-      success: true,
-      data: { task_id: 'task-123', status: TaskStatus.RUNNING, description: 'test task' },
-      message: 'OK',
-    } as any);
+    mock.setRpcSuccessResponse('sched.get_task', { task_id: 'task-123', status: 'running' });
 
     const taskManager = new TaskManager(mock);
     const task = await taskManager.get('task-123');
@@ -109,150 +99,144 @@ describe('TaskManager', () => {
 
   test('should cancel task', async () => {
     const mock = new MockClient();
-    mock.setResponse('POST', '/api/v1/tasks/task-123/cancel', {
-      success: true,
-      data: {},
-      message: 'OK',
-    } as any);
+    mock.setRpcSuccessResponse('sched.cancel', {});
 
     const taskManager = new TaskManager(mock);
     await taskManager.cancel('task-123');
 
     const log = mock.getRequestLog();
-    expect(log.some((r) => r.method === 'POST' && r.path === '/api/v1/tasks/task-123/cancel')).toBe(true);
+    expect(log.some((r) => r.method === 'RPC' && r.path === 'sched.cancel')).toBe(true);
   });
 });
 
 describe('MemoryManager', () => {
   test('should write memory', async () => {
     const mock = new MockClient();
-    mock.setResponse('POST', '/api/v1/memories', {
-      success: true,
-      data: { memory_id: 'mem-123' },
-      message: 'OK',
-    } as any);
+    mock.setRpcSuccessResponse('mem.write', { record_id: 'mem-123' });
 
     const memoryManager = new MemoryManager(mock);
     const memory = await memoryManager.write('test content', MemoryLayer.L1);
 
     expect(memory.id).toBe('mem-123');
+    expect(memory.layer).toBe(MemoryLayer.L1);
   });
 
   test('should search memory', async () => {
     const mock = new MockClient();
-    mock.setResponse('GET', '/api/v1/memories/search', {
-      success: true,
-      data: { memories: [{ memory_id: 'mem-1', content: 'test 1', layer: MemoryLayer.L1 }], total: 1 },
-      message: 'OK',
-    } as any);
+    mock.setRpcSuccessResponse('mem.search', {
+      results: [{ record_id: 'mem-1', score: 0.9 }],
+      total: 1,
+    });
+    mock.setRpcSuccessResponse('mem.get', {
+      data: 'test 1',
+      length: 6,
+      metadata: JSON.stringify({ layer: MemoryLayer.L1 }),
+    });
 
     const memoryManager = new MemoryManager(mock);
     const result = await memoryManager.search('test query', 5);
 
     expect(result.memories).toHaveLength(1);
     expect(result.memories[0].id).toBe('mem-1');
+    expect(result.memories[0].content).toBe('test 1');
     expect(result.total).toBe(1);
   });
 
   test('should get memory by ID', async () => {
     const mock = new MockClient();
-    mock.setResponse('GET', '/api/v1/memories/mem-123', {
-      success: true,
-      data: { memory_id: 'mem-123', content: 'test content', layer: MemoryLayer.L1 },
-      message: 'OK',
-    } as any);
+    mock.setRpcSuccessResponse('mem.get', {
+      data: 'test content',
+      length: 12,
+      metadata: JSON.stringify({ layer: MemoryLayer.L1 }),
+    });
 
     const memoryManager = new MemoryManager(mock);
     const memory = await memoryManager.get('mem-123');
 
     expect(memory.id).toBe('mem-123');
     expect(memory.content).toBe('test content');
+    expect(memory.layer).toBe(MemoryLayer.L1);
   });
 
   test('should delete memory', async () => {
     const mock = new MockClient();
-    mock.setResponse('DELETE', '/api/v1/memories/mem-123', { data: {} });
+    mock.setRpcSuccessResponse('mem.delete', {});
 
     const memoryManager = new MemoryManager(mock);
     await memoryManager.delete('mem-123');
 
     const log = mock.getRequestLog();
-    expect(log.some((r) => r.method === 'DELETE' && r.path === '/api/v1/memories/mem-123')).toBe(true);
+    expect(log.some((r) => r.method === 'RPC' && r.path === 'mem.delete')).toBe(true);
   });
 });
 
 describe('SessionManager', () => {
   test('should create session', async () => {
     const mock = new MockClient();
-    mock.setResponse('POST', '/api/v1/sessions', {
-      success: true,
-      data: { session_id: 'sess-123' },
-      message: 'OK',
-    } as any);
 
     const sessionManager = new SessionManager(mock);
     const session = await sessionManager.create('user-123');
 
-    expect(session.id).toBe('sess-123');
+    expect(session.id).toMatch(/^sess_/);
+    expect(session.userId).toBe('user-123');
+    expect(session.status).toBe(SessionStatus.ACTIVE);
   });
 
   test('should set context', async () => {
     const mock = new MockClient();
-    mock.setResponse('POST', '/api/v1/sessions/sess-123/context', {
-      success: true,
-      data: {},
-      message: 'OK',
-    } as any);
 
     const sessionManager = new SessionManager(mock);
-    await sessionManager.setContext('sess-123', 'key', 'value');
+    const session = await sessionManager.create('user-123');
+    await sessionManager.setContext(session.id, 'key', 'value');
 
-    const log = mock.getRequestLog();
-    expect(log.some((r) => r.method === 'POST' && r.path === '/api/v1/sessions/sess-123/context')).toBe(true);
+    expect(await sessionManager.getContext(session.id, 'key')).toBe('value');
   });
 
   test('should close session', async () => {
     const mock = new MockClient();
-    mock.setResponse('DELETE', '/api/v1/sessions/sess-123', {
-      success: true,
-      data: {},
-      message: 'OK',
-    } as any);
+    mock.setRpcSuccessResponse('agent.run_cancel', {});
 
     const sessionManager = new SessionManager(mock);
-    await sessionManager.close('sess-123');
+    const session = await sessionManager.create('user-123');
+    await sessionManager.close(session.id);
+
+    const closed = await sessionManager.get(session.id);
+    expect(closed.status).toBe(SessionStatus.INACTIVE);
 
     const log = mock.getRequestLog();
-    expect(log.some((r) => r.method === 'DELETE' && r.path === '/api/v1/sessions/sess-123')).toBe(true);
+    expect(log.some((r) => r.method === 'RPC' && r.path === 'agent.run_cancel')).toBe(true);
   });
 });
 
 describe('SkillManager', () => {
   test('should load skill', async () => {
     const mock = new MockClient();
-    mock.setResponse('POST', '/api/v1/skills/my-skill/load', {
-      success: true,
-      data: { name: 'my-skill', version: '1.0.0', description: 'Test skill' },
-      message: 'OK',
-    } as any);
+    mock.setRpcSuccessResponse('tool.get_tool', {
+      id: 'my-skill',
+      name: 'my-skill',
+      description: 'Test skill',
+      available: true,
+    });
 
     const skillManager = new SkillManager(mock);
     const skill = await skillManager.load('my-skill');
 
     expect(skill.name).toBe('my-skill');
+    expect(skill.description).toBe('Test skill');
   });
 
   test('should execute skill', async () => {
     const mock = new MockClient();
-    mock.setResponse('POST', '/api/v1/skills/my-skill/execute', {
-      success: true,
-      data: { output: { result: 'success' } },
-      message: 'OK',
-    } as any);
+    mock.setRpcSuccessResponse('tool.execute_tool', {
+      success: 1,
+      output: { result: 'success' },
+      exit_code: 0,
+    });
 
     const skillManager = new SkillManager(mock);
     const result = await skillManager.execute('my-skill', { param: 'value' });
 
+    expect(result.success).toBe(true);
     expect((result.output as any).result).toBe('success');
   });
 });

@@ -3,37 +3,40 @@
 
 // AgentRT TypeScript SDK - Session Manager Module
 // Version: 0.1.21
-// Last updated: 2026-03-24
+// Last updated: 2026-12-03
 //
 // 提供会话的创建、查询、上下文管理、清理等生命周期管理功能。
-// 与 Go SDK modules/session/manager.go 保持一致。
+//
+// 契约说明：agent_d 没有会话 CRUD RPC。运行时以调用方传入的 session_id
+// 关联 agent.run / mem 账本，agent.turns 提供运行中回合快照，而
+// agent.run_cancel 可按 session_id 取消在途运行。因此：
+//   - 会话 ID 与上下文由 SDK 侧注册表维护（同一 AgentRT 实例内有效）；
+//   - get() 在本地缺失时会向 agent.turns 核实运行时是否仍有该会话；
+//   - close() 会尽力调用 agent.run_cancel 终止该会话的在途运行。
+// 会话上下文不跨进程持久化，这是服务端能力边界，不是缓存遗漏。
 
 import { APIClient } from '../client';
-import {
-  Session,
-  SessionStatus,
-  ListOptions,
-  APIResponse,
-} from '../types';
+import { Session, SessionStatus, ListOptions } from '../types';
 import { AgentOSError, ErrorCode } from '../errors';
-import {
-  extractDataMap,
-  getString,
-  getInt64,
-  getMap,
-  parseTime,
-  buildListPath,
-  parseList,
-  listOptionsToParams,
-  validateAndExtractData,
-  validateRequiredString,
-} from '../utils';
+import { validateRequiredString } from '../utils';
+
+/** 默认会话空闲过期时间：24 小时（cleanExpired / isExpired 的唯一口径） */
+const SESSION_TTL_MS = 24 * 60 * 60 * 1000;
+
+/** agent.turns 返回的单条回合（run/agent_turn_ckpt.c） */
+interface AgentTurnPayload {
+  session_id?: unknown;
+  turn_id?: unknown;
+  state?: unknown;
+}
 
 /**
  * SessionManager 管理会话完整生命周期
  */
 export class SessionManager {
   private api: APIClient;
+  /** SDK 侧会话注册表（服务端无会话 CRUD RPC） */
+  private sessions: Map<string, Session> = new Map();
 
   /**
    * 创建新的会话管理器实例
@@ -62,27 +65,18 @@ export class SessionManager {
   ): Promise<Session> {
     validateRequiredString(userId, '用户ID');
 
-    const body: Record<string, unknown> = { user_id: userId };
-    if (metadata) {
-      body['metadata'] = metadata;
-    }
-
-    const resp = await this.api.post<APIResponse<{ session_id: string }>>(
-      '/api/v1/sessions',
-      body,
-    );
-
-    const data = validateAndExtractData(resp, '会话创建响应格式异常');
-
-    return {
-      id: getString(data, 'session_id'),
+    const now = new Date();
+    const session: Session = {
+      id: generateSessionId(),
       userId,
       status: SessionStatus.ACTIVE,
       context: {},
       metadata,
-      createdAt: new Date(),
-      lastActivity: new Date(),
+      createdAt: now,
+      lastActivity: now,
     };
+    this.sessions.set(session.id, session);
+    return { ...session, context: { ...session.context } };
   }
 
   /**
@@ -92,10 +86,31 @@ export class SessionManager {
   async get(sessionId: string): Promise<Session> {
     validateRequiredString(sessionId, '会话ID');
 
-    const resp = await this.api.get<APIResponse>(`/api/v1/sessions/${sessionId}`);
-    const data = validateAndExtractData(resp, '会话详情响应格式异常');
+    const local = this.sessions.get(sessionId);
+    if (local) {
+      return { ...local, context: { ...local.context } };
+    }
 
-    return this.parseSessionFromMap(data);
+    // 本地没有时向运行时核实：agent.turns 返回全部回合，按 session_id 过滤
+    const payload = await this.api.rpc<{ turns?: AgentTurnPayload[] }>('agent.turns');
+    const turns = Array.isArray(payload?.turns) ? payload.turns : [];
+    const matched = turns.filter((t) => t.session_id === sessionId);
+    if (matched.length === 0) {
+      throw new AgentOSError(`会话 ${sessionId} 不存在`, ErrorCode.NOT_FOUND);
+    }
+
+    const now = new Date();
+    const session: Session = {
+      id: sessionId,
+      userId: '',
+      status: SessionStatus.ACTIVE,
+      context: {},
+      metadata: { turns: matched.length },
+      createdAt: now,
+      lastActivity: now,
+    };
+    this.sessions.set(sessionId, session);
+    return { ...session, context: {} };
   }
 
   /**
@@ -104,15 +119,14 @@ export class SessionManager {
    * @param key - 键
    * @param value - 值
    */
-  async setContext(
-    sessionId: string,
-    key: string,
-    value: unknown,
-  ): Promise<void> {
+  async setContext(sessionId: string, key: string, value: unknown): Promise<void> {
     validateRequiredString(sessionId, '会话ID');
     validateRequiredString(key, '上下文键');
 
-    await this.api.post(`/api/v1/sessions/${sessionId}/context`, { key, value });
+    const session = await this.ensureSession(sessionId);
+    const context = (session.context ??= {});
+    context[key] = value;
+    session.lastActivity = new Date();
   }
 
   /**
@@ -122,16 +136,8 @@ export class SessionManager {
    */
   async getContext(sessionId: string, key: string): Promise<unknown> {
     validateRequiredString(sessionId, '会话ID');
-
-    const resp = await this.api.get<APIResponse<{ value: unknown }>>(
-      `/api/v1/sessions/${sessionId}/context/${key}`,
-    );
-
-    const data = extractDataMap(resp);
-    if (!data) {
-      return undefined;
-    }
-    return data['value'];
+    const session = await this.ensureSession(sessionId);
+    return session.context?.[key];
   }
 
   /**
@@ -140,16 +146,8 @@ export class SessionManager {
    */
   async getAllContext(sessionId: string): Promise<Record<string, unknown>> {
     validateRequiredString(sessionId, '会话ID');
-
-    const resp = await this.api.get<APIResponse<{ context: Record<string, unknown> }>>(
-      `/api/v1/sessions/${sessionId}/context`,
-    );
-
-    const data = extractDataMap(resp);
-    if (!data) {
-      return {};
-    }
-    return getMap(data, 'context') ?? {};
+    const session = await this.ensureSession(sessionId);
+    return { ...session.context };
   }
 
   /**
@@ -159,16 +157,33 @@ export class SessionManager {
    */
   async deleteContext(sessionId: string, key: string): Promise<void> {
     validateRequiredString(sessionId, '会话ID');
-    await this.api.delete(`/api/v1/sessions/${sessionId}/context/${key}`);
+    validateRequiredString(key, '上下文键');
+
+    const session = await this.ensureSession(sessionId);
+    if (session.context) {
+      delete session.context[key];
+    }
+    session.lastActivity = new Date();
   }
 
   /**
    * 关闭指定会话
+   *
+   * 运行时没有会话关闭 RPC；这里尽力取消该 session_id 的在途运行
+   * （agent.run_cancel），并把本地会话标记为非活跃。
    * @param sessionId - 会话 ID
    */
   async close(sessionId: string): Promise<void> {
     validateRequiredString(sessionId, '会话ID');
-    await this.api.delete(`/api/v1/sessions/${sessionId}`);
+
+    const session = await this.ensureSession(sessionId);
+    try {
+      await this.api.rpc('agent.run_cancel', { session_id: sessionId });
+    } catch {
+      // 无在途运行时 run_cancel 不是错误路径；网络异常也不阻断本地关闭
+    }
+    session.status = SessionStatus.INACTIVE;
+    session.lastActivity = new Date();
   }
 
   /**
@@ -176,9 +191,7 @@ export class SessionManager {
    * @param opts - 列表选项
    */
   async list(opts?: ListOptions): Promise<Session[]> {
-    const path = buildListPath('/api/v1/sessions', opts);
-    const resp = await this.api.get<APIResponse>(path);
-    return parseList(resp, 'sessions', (item) => this.parseSessionFromMap(item), '会话列表响应格式异常');
+    return paginate(this.snapshot(), opts);
   }
 
   /**
@@ -187,19 +200,18 @@ export class SessionManager {
    * @param opts - 列表选项
    */
   async listByUser(userId: string, opts?: ListOptions): Promise<Session[]> {
-    const params: Record<string, string> = { user_id: userId };
-    Object.assign(params, listOptionsToParams(opts));
-    const path = '/api/v1/sessions?' + new URLSearchParams(params).toString();
-    const resp = await this.api.get<APIResponse>(path);
-    return parseList(resp, 'sessions', (item) => this.parseSessionFromMap(item), '会话列表响应格式异常');
+    validateRequiredString(userId, '用户ID');
+    return paginate(
+      this.snapshot().filter((s) => s.userId === userId),
+      opts,
+    );
   }
 
   /**
    * 列出当前所有活跃会话
    */
   async listActive(): Promise<Session[]> {
-    const resp = await this.api.get<APIResponse>('/api/v1/sessions?status=active');
-    return parseList(resp, 'sessions', (item) => this.parseSessionFromMap(item), '会话列表响应格式异常');
+    return this.snapshot().filter((s) => s.status === SessionStatus.ACTIVE);
   }
 
   /**
@@ -207,20 +219,13 @@ export class SessionManager {
    * @param sessionId - 会话 ID
    * @param metadata - 元数据
    */
-  async update(
-    sessionId: string,
-    metadata: Record<string, unknown>,
-  ): Promise<Session> {
+  async update(sessionId: string, metadata: Record<string, unknown>): Promise<Session> {
     validateRequiredString(sessionId, '会话ID');
 
-    const resp = await this.api.put<APIResponse>(
-      `/api/v1/sessions/${sessionId}`,
-      { metadata },
-    );
-
-    const data = validateAndExtractData(resp, '会话更新响应格式异常');
-
-    return this.parseSessionFromMap(data);
+    const session = await this.ensureSession(sessionId);
+    session.metadata = metadata;
+    session.lastActivity = new Date();
+    return { ...session, context: { ...session.context } };
   }
 
   /**
@@ -229,7 +234,8 @@ export class SessionManager {
    */
   async refresh(sessionId: string): Promise<void> {
     validateRequiredString(sessionId, '会话ID');
-    await this.api.post(`/api/v1/sessions/${sessionId}/refresh`);
+    const session = await this.ensureSession(sessionId);
+    session.lastActivity = new Date();
   }
 
   /**
@@ -237,62 +243,84 @@ export class SessionManager {
    * @param sessionId - 会话 ID
    */
   async isExpired(sessionId: string): Promise<boolean> {
-    const session = await this.get(sessionId);
-    return session.status === SessionStatus.EXPIRED;
+    const session = await this.ensureSession(sessionId);
+    if (session.status === SessionStatus.EXPIRED) {
+      return true;
+    }
+    if (Date.now() - session.lastActivity.getTime() > SESSION_TTL_MS) {
+      session.status = SessionStatus.EXPIRED;
+      return true;
+    }
+    return false;
   }
 
   /**
    * 获取会话总数
    */
   async count(): Promise<number> {
-    const resp = await this.api.get<APIResponse<{ count: number }>>('/api/v1/sessions/count');
-    const data = extractDataMap(resp);
-    if (!data) {
-      return 0;
-    }
-    return getInt64(data, 'count');
+    return this.sessions.size;
   }
 
   /**
    * 获取活跃会话数
    */
   async countActive(): Promise<number> {
-    const resp = await this.api.get<APIResponse<{ count: number }>>(
-      '/api/v1/sessions/count?status=active',
-    );
-    const data = extractDataMap(resp);
-    if (!data) {
-      return 0;
-    }
-    return getInt64(data, 'count');
+    return this.snapshot().filter((s) => s.status === SessionStatus.ACTIVE).length;
   }
 
   /**
    * 清理所有已过期的会话，返回清理数量
    */
   async cleanExpired(): Promise<number> {
-    const resp = await this.api.post<APIResponse<{ cleaned: number }>>(
-      '/api/v1/sessions/clean-expired',
-    );
-    const data = extractDataMap(resp);
-    if (!data) {
-      return 0;
+    const now = Date.now();
+    let cleaned = 0;
+    for (const [id, session] of this.sessions) {
+      if (
+        session.status === SessionStatus.EXPIRED ||
+        now - session.lastActivity.getTime() > SESSION_TTL_MS
+      ) {
+        this.sessions.delete(id);
+        cleaned++;
+      }
     }
-    return getInt64(data, 'cleaned');
+    return cleaned;
   }
 
   /**
-   * 从 map 解析 Session 结构
+   * 取会话；本地缺失时按运行时回合核实并补登记
    */
-  private parseSessionFromMap(data: Record<string, unknown>): Session {
-    return {
-      id: getString(data, 'session_id'),
-      userId: getString(data, 'user_id'),
-      status: getString(data, 'status') as SessionStatus,
-      context: getMap(data, 'context'),
-      metadata: getMap(data, 'metadata'),
-      createdAt: parseTime(getString(data, 'created_at')),
-      lastActivity: parseTime(getString(data, 'last_activity')),
-    };
+  private async ensureSession(sessionId: string): Promise<Session> {
+    const local = this.sessions.get(sessionId);
+    if (local) {
+      return local;
+    }
+    await this.get(sessionId);
+    const created = this.sessions.get(sessionId);
+    if (!created) {
+      throw new AgentOSError(`会话 ${sessionId} 不存在`, ErrorCode.NOT_FOUND);
+    }
+    return created;
   }
+
+  /** 会话快照（按最近活跃降序） */
+  private snapshot(): Session[] {
+    return Array.from(this.sessions.values())
+      .sort((a, b) => b.lastActivity.getTime() - a.lastActivity.getTime())
+      .map((s) => ({ ...s, context: { ...s.context } }));
+  }
+}
+
+/** 生成 `sess_<16hex>_<4hex>`，与 agent_d 会话 ID 形状一致（运行时不校验来源）。 */
+function generateSessionId(): string {
+  const hex = (n: number): string =>
+    Array.from({ length: n }, () => Math.floor(Math.random() * 16).toString(16)).join('');
+  return `sess_${hex(16)}_${hex(4)}`;
+}
+
+/** 按 ListOptions.pagination 切页（默认第 1 页、每页 20）。 */
+function paginate(sessions: Session[], opts?: ListOptions): Session[] {
+  const page = opts?.pagination?.page ?? 1;
+  const pageSize = opts?.pagination?.pageSize ?? 20;
+  const offset = (Math.max(page, 1) - 1) * Math.max(pageSize, 1);
+  return sessions.slice(offset, offset + Math.max(pageSize, 1));
 }
