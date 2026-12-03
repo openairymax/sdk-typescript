@@ -81,6 +81,3 @@ export {
 
 // 工具函数
 export * from './utils';
-
-/** SDK 版本号 */
-export const VERSION = '0.1.21';
