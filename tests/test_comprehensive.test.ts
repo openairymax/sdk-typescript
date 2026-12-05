@@ -203,6 +203,7 @@ describe('SessionManager', () => {
     const closed = await sessionManager.get(session.id);
     expect(closed.status).toBe(SessionStatus.INACTIVE);
 
+    // 网关 JSON-RPC 面只承载 agent.cancel（run_cancel 是 agent_d 内部方法名）
     const log = mock.getRequestLog();
     expect(log.some((r) => r.method === 'RPC' && r.path === 'agent.cancel')).toBe(true);
   });
@@ -238,6 +239,39 @@ describe('SkillManager', () => {
 
     expect(result.success).toBe(true);
     expect((result.output as any).result).toBe('success');
+  });
+
+  test('validate derives required params from tool.list_tools input_schema', async () => {
+    const mock = new MockClient();
+    // tool.get_tool 的 params 只有 name/schema，不回必填标记；必填口径只在
+    // 目录项的 input_schema.required（与执行期 validator 同源）
+    mock.setRpcSuccessResponse('tool.list_tools', [
+      {
+        id: 'my-skill',
+        name: 'my-skill',
+        available: true,
+        params: [{ name: 'q', schema: '{"type":"string"}' }],
+        input_schema: {
+          type: 'object',
+          properties: { q: { type: 'string' } },
+          required: ['q'],
+        },
+      },
+    ]);
+
+    const skillManager = new SkillManager(mock);
+    const missing = await skillManager.validate('my-skill', {});
+    expect(missing.valid).toBe(false);
+    expect(missing.errors).toEqual(['缺少必填参数: q']);
+
+    const ok = await skillManager.validate('my-skill', { q: 'x' });
+    expect(ok.valid).toBe(true);
+
+    await expect(skillManager.validate('no-such-skill', {})).rejects.toMatchObject({
+      code: ErrorCode.NOT_FOUND,
+    });
+    const log = mock.getRequestLog();
+    expect(log.some((r) => r.method === 'RPC' && r.path === 'tool.get_tool')).toBe(false);
   });
 });
 

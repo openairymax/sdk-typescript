@@ -239,8 +239,10 @@ export class SkillManager {
   /**
    * 验证技能参数是否合法
    *
-   * 服务端没有独立的 validate RPC；这里按 tool.get_tool 返回的
-   * input_schema.required 做必填项校验，其余交由执行期裁决。
+   * 服务端没有独立的 validate RPC。tool.get_tool 回的 params 只有
+   * name/schema，不携带必填标记；必填口径只经 tool.list_tools 的
+   * input_schema.required 暴露（与执行期 tool_d validator 同源），故按 id
+   * 取目录项做必填校验，其余交由执行期裁决。
    * @param skillId - 技能 ID
    * @param parameters - 参数
    */
@@ -249,9 +251,13 @@ export class SkillManager {
     parameters: Record<string, unknown>,
   ): Promise<{ valid: boolean; errors: string[] }> {
     validateRequiredString(skillId, '技能ID');
-    const def = await this.api.rpc<ToolDefinition>('tool.get_tool', { tool_id: skillId });
+    const def = (await this.listDefinitions()).find((t) => t.id === skillId);
+    if (!def) {
+      // 目录只含可见工具：不存在与被策略拒绝都不可执行，同一口径
+      throw new AgentOSError(`技能不存在或不可见: ${skillId}`, ErrorCode.NOT_FOUND);
+    }
     const errors: string[] = [];
-    const schema = def?.input_schema;
+    const schema = def.input_schema;
     if (schema && typeof schema === 'object') {
       const required = (schema as Record<string, unknown>)['required'];
       if (Array.isArray(required)) {
