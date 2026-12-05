@@ -14,6 +14,7 @@
  */
 
 import axios, { AxiosInstance } from 'axios';
+import { Readable } from 'stream';
 import { AgentOSError, ErrorCode, NetworkError, TimeoutError, HttpError } from './errors';
 import { newConfig, withEndpoint, manager } from './config';
 
@@ -241,13 +242,32 @@ export class ProtocolClient {
       },
     );
 
-    const stream = response.data;
-    stream.on('data', (chunk: Buffer) => {
-      onChunk(chunk);
-    });
-
-    return new Promise((resolve, reject) => {
-      stream.on('end', resolve);
+    const stream: Readable = response.data;
+    return new Promise<void>((resolve, reject) => {
+      /* 帧边界与 TCP 分块无关：一次 data 可能只有半帧，也可能粘多帧。
+       * 按空行切帧、剥掉 "data: " 前缀后只把 JSON 载荷交给 onChunk；没有
+       * data 行的帧（event:/id:/注释）跳过。按字符串而非字节缓冲，多字节
+       * UTF-8 跨分块由解码器拼接。流结束时未以空行收尾的残帧按 SSE 语义
+       * 丢弃（网关每帧都是一次完整写入，残帧只可能是截断的坏帧）。 */
+      let pending = '';
+      let chain: Promise<void> = Promise.resolve();
+      stream.setEncoding('utf8');
+      stream.on('data', (text: string) => {
+        pending += text;
+        for (let sep = pending.indexOf('\n\n'); sep !== -1; sep = pending.indexOf('\n\n')) {
+          const frame = pending.slice(0, sep);
+          pending = pending.slice(sep + 2);
+          const payload = sseFrameData(frame);
+          if (payload === null) continue;
+          /* 逐帧串行交付保持顺序；消费方同步/异步失败都落在链上，流结束
+           * 时汇总为 reject（若在 data 回调里直接 reject，end 事件可能先到
+           * 而把失败吞成 resolve）。no-op catch 只为避免 end 前的未处理
+           * rejection 告警，失败仍由链尾带出。 */
+          chain = chain.then(() => onChunk(Buffer.from(payload)));
+          chain.catch(() => {});
+        }
+      });
+      stream.on('end', () => chain.then(resolve, reject));
       stream.on('error', reject);
     });
   }
@@ -396,6 +416,20 @@ export class ProtocolClient {
   private sleep(ms: number): Promise<void> {
     return new Promise(resolve => setTimeout(resolve, ms));
   }
+}
+
+/**
+ * 从一个完整 SSE 帧（不含结尾空行）取 data 载荷：按 SSE 语义拼接全部
+ * data 行（多行以 \n 连接，值首的一个空格去掉），无 data 行返回 null。
+ */
+function sseFrameData(frame: string): string | null {
+  const lines: string[] = [];
+  for (const raw of frame.split('\n')) {
+    const line = raw.endsWith('\r') ? raw.slice(0, -1) : raw;
+    if (!line.startsWith('data:')) continue;
+    lines.push(line.startsWith('data: ') ? line.slice(6) : line.slice(5));
+  }
+  return lines.length > 0 ? lines.join('\n') : null;
 }
 
 /**
