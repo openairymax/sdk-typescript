@@ -194,7 +194,7 @@ describe('SessionManager', () => {
 
   test('should close session', async () => {
     const mock = new MockClient();
-    mock.setRpcSuccessResponse('agent.run_cancel', {});
+    mock.setRpcSuccessResponse('agent.cancel', {});
 
     const sessionManager = new SessionManager(mock);
     const session = await sessionManager.create('user-123');
@@ -204,7 +204,7 @@ describe('SessionManager', () => {
     expect(closed.status).toBe(SessionStatus.INACTIVE);
 
     const log = mock.getRequestLog();
-    expect(log.some((r) => r.method === 'RPC' && r.path === 'agent.run_cancel')).toBe(true);
+    expect(log.some((r) => r.method === 'RPC' && r.path === 'agent.cancel')).toBe(true);
   });
 });
 

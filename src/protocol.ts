@@ -328,7 +328,7 @@ export class ProtocolClient {
         'tool.execute_tool',
         'tool.register',
         'agent.run',
-        'agent.run_cancel',
+        'agent.cancel',
         'agent.turns',
       ],
       features: ['json-rpc-over-http', 'sse-stream'],

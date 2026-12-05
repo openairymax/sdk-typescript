@@ -9,10 +9,11 @@
 //
 // 契约说明：agent_d 没有会话 CRUD RPC。运行时以调用方传入的 session_id
 // 关联 agent.run / mem 账本，agent.turns 提供运行中回合快照，而
-// agent.run_cancel 可按 session_id 取消在途运行。因此：
+// agent.cancel 可按 session_id 取消在途运行（run_cancel 是 agent_d 的内部
+// 方法名，网关 JSON-RPC 面只承载 agent.cancel）。因此：
 //   - 会话 ID 与上下文由 SDK 侧注册表维护（同一 AgentRT 实例内有效）；
 //   - get() 在本地缺失时会向 agent.turns 核实运行时是否仍有该会话；
-//   - close() 会尽力调用 agent.run_cancel 终止该会话的在途运行。
+//   - close() 会尽力调用 agent.cancel 终止该会话的在途运行。
 // 会话上下文不跨进程持久化，这是服务端能力边界，不是缓存遗漏。
 
 import { APIClient } from '../client';
@@ -170,7 +171,8 @@ export class SessionManager {
    * 关闭指定会话
    *
    * 运行时没有会话关闭 RPC；这里尽力取消该 session_id 的在途运行
-   * （agent.run_cancel），并把本地会话标记为非活跃。
+   * （网关登记的 agent.cancel，由网关转发为 agent_d 的 run_cancel），并把
+   * 本地会话标记为非活跃。
    * @param sessionId - 会话 ID
    */
   async close(sessionId: string): Promise<void> {
@@ -178,9 +180,9 @@ export class SessionManager {
 
     const session = await this.ensureSession(sessionId);
     try {
-      await this.api.rpc('agent.run_cancel', { session_id: sessionId });
+      await this.api.rpc('agent.cancel', { session_id: sessionId });
     } catch {
-      // 无在途运行时 run_cancel 不是错误路径；网络异常也不阻断本地关闭
+      // 无在途运行时 agent.cancel 回 NOT_FOUND，不是错误路径；网络异常也不阻断本地关闭
     }
     session.status = SessionStatus.INACTIVE;
     session.lastActivity = new Date();

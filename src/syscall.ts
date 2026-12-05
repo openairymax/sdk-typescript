@@ -47,7 +47,7 @@ const SYSCALL_RPC_METHOD: Record<string, string | null> = {
   'memory.delete': 'mem.delete',
   'session.create': null,
   'session.get': null,
-  'session.close': 'agent.run_cancel',
+  'session.close': 'agent.cancel',
   'session.list': null,
   'session.set_context': null,
   'session.get_context': null,
